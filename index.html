@@ -508,9 +508,16 @@ footer a:hover{color:#f0a08e}
 /* ===== Scrolling style: a quiet ticker of everything Jose does, then the
    services as a swipe strip — one photograph at a time, next one peeking. ===== */
 .ticker{border-top:1px solid var(--line);border-bottom:1px solid var(--line);
-  overflow:hidden;padding:20px 0;background:#fff}
-.ticker-track{display:flex;width:max-content;animation:ticker 38s linear infinite}
-.ticker:hover .ticker-track{animation-play-state:paused}
+  overflow:hidden;padding:20px 0;background:#fff;
+  cursor:grab;touch-action:pan-y;user-select:none;-webkit-user-select:none;
+  -webkit-tap-highlight-color:transparent}
+.ticker.dragging{cursor:grabbing}
+.ticker-track{display:flex;width:max-content;animation:ticker 38s linear infinite;
+  will-change:transform}
+/* Once the script below takes over, it drives the transform itself so the
+   ticker can be dragged either way and resumes scrolling when released.
+   (No hover-pause: on touch screens :hover sticks and froze it for good.) */
+.ticker.ticker-live .ticker-track{animation:none}
 .ticker-set{display:flex;align-items:center;flex:none}
 .ticker-set span{font-family:var(--serif);font-style:italic;
   font-size:clamp(19px,2.6vw,24px);padding:0 28px;white-space:nowrap}
@@ -1758,6 +1765,161 @@ window.openQuiz = function(trigger){
     }, {threshold: 0.15}).observe(figure);
   }
   schedule();
+})();
+</script>
+<script>
+/* Services ticker: auto-scrolls slowly, but it is grabbable.
+   Touch, swipe, or mouse-drag it back and forth; on release it glides
+   with momentum, pauses briefly, then resumes scrolling from wherever
+   it was left — it never stays stopped. Reduced motion: no auto-scroll
+   or momentum, dragging still works by hand. */
+(function(){
+  var ticker = document.querySelector('.ticker');
+  if(!ticker) return;
+  var track = ticker.querySelector('.ticker-track');
+  var firstSet = track && track.querySelector('.ticker-set');
+  if(!track || !firstSet) return;
+
+  var reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  var reduceMotion = reduceQuery.matches;
+  var LOOP_SECONDS = 38;    /* same pace as the old CSS animation */
+  var RESUME_PAUSE = 650;   /* brief stillness after letting go */
+  var RAMP_MS = 900;        /* ease back up to full speed */
+
+  var offset = 0;           /* px, always kept in (-loopWidth, 0] */
+  var velocity = 0;         /* px per second, while gliding */
+  var mode = 'auto';        /* auto | dragging | momentum | waiting */
+  var resumeAt = 0, rampStart = 0;
+  var dragging = false, dragId = null, lastX = 0, samples = [];
+  var onScreen = true, lastFrame = null;
+
+  function setMode(next){
+    mode = next;
+    ticker.setAttribute('data-ticker-state', next);
+  }
+  function loopWidth(){ return firstSet.offsetWidth || 1; }
+  function render(){
+    var loop = loopWidth();
+    offset = ((offset % loop) + loop) % loop;
+    if(offset > 0) offset -= loop;
+    track.style.transform = 'translate3d(' + offset + 'px,0,0)';
+  }
+  /* On very wide screens two sets are not enough to cover the viewport
+     plus one loop, which would show a gap — clone sets until they do. */
+  function ensureCoverage(){
+    var need = ticker.clientWidth + loopWidth(), guard = 0;
+    while(track.offsetWidth < need && guard++ < 10){
+      track.appendChild(firstSet.cloneNode(true));
+    }
+  }
+
+  /* Pick up wherever the CSS animation had got to, then take over. */
+  try{
+    var matrix = new DOMMatrixReadOnly(window.getComputedStyle(track).transform);
+    if(isFinite(matrix.m41)) offset = matrix.m41;
+  }catch(e){}
+  ticker.classList.add('ticker-live');
+  setMode('auto');
+  ensureCoverage();
+  render();
+  if(document.fonts && document.fonts.ready){
+    document.fonts.ready.then(function(){ ensureCoverage(); render(); });
+  }
+  window.addEventListener('resize', function(){ ensureCoverage(); render(); });
+
+  function frame(now){
+    window.requestAnimationFrame(frame);
+    if(lastFrame === null){ lastFrame = now; return; }
+    var dt = Math.min((now - lastFrame) / 1000, 0.05);
+    lastFrame = now;
+    if(!onScreen || document.hidden || dt <= 0) return;
+
+    if(mode === 'auto' && !reduceMotion){
+      var ramp = rampStart ? Math.min(1, (now - rampStart) / RAMP_MS) : 1;
+      var eased = ramp * ramp * (3 - 2 * ramp);
+      offset -= (loopWidth() / LOOP_SECONDS) * eased * dt;
+      render();
+    }else if(mode === 'momentum'){
+      offset += velocity * dt;
+      velocity *= Math.exp(-2.4 * dt);
+      render();
+      if(Math.abs(velocity) < 24){
+        velocity = 0;
+        resumeAt = now + RESUME_PAUSE;
+        setMode('waiting');
+      }
+    }else if(mode === 'waiting' && now >= resumeAt){
+      rampStart = now;
+      setMode('auto');
+    }
+  }
+  window.requestAnimationFrame(frame);
+
+  if('IntersectionObserver' in window){
+    new IntersectionObserver(function(entries){
+      onScreen = entries[0].isIntersecting;
+    }, {threshold: 0}).observe(ticker);
+  }
+
+  ticker.addEventListener('pointerdown', function(e){
+    if(dragging || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    dragging = true;
+    dragId = e.pointerId;
+    velocity = 0;
+    lastX = e.clientX;
+    samples = [{x: e.clientX, t: performance.now()}];
+    ticker.classList.add('dragging');
+    setMode('dragging');
+    try{ ticker.setPointerCapture(e.pointerId); }catch(err){}
+    if(e.pointerType === 'mouse') e.preventDefault();
+  });
+
+  ticker.addEventListener('pointermove', function(e){
+    if(!dragging || e.pointerId !== dragId) return;
+    var now = performance.now();
+    offset += e.clientX - lastX;
+    lastX = e.clientX;
+    render();
+    samples.push({x: e.clientX, t: now});
+    while(samples.length > 2 && now - samples[0].t > 140) samples.shift();
+  });
+
+  function endDrag(e, cancelled){
+    if(!dragging || (e && e.pointerId !== undefined && e.pointerId !== dragId)) return;
+    dragging = false;
+    dragId = null;
+    ticker.classList.remove('dragging');
+    var now = performance.now();
+    var recent = samples.filter(function(s){ return now - s.t <= 120; });
+    velocity = 0;
+    if(!cancelled && !reduceMotion && recent.length > 1){
+      var first = recent[0], last = recent[recent.length - 1];
+      var span = (last.t - first.t) / 1000;
+      if(span > 0) velocity = Math.max(-2400, Math.min(2400, (last.x - first.x) / span));
+    }
+    samples = [];
+    if(Math.abs(velocity) > 60){
+      setMode('momentum');
+    }else{
+      velocity = 0;
+      resumeAt = now + RESUME_PAUSE;
+      setMode('waiting');
+    }
+  }
+  ticker.addEventListener('pointerup', function(e){ endDrag(e, false); });
+  ticker.addEventListener('pointercancel', function(e){ endDrag(e, true); });
+  ticker.addEventListener('lostpointercapture', function(e){ endDrag(e, true); });
+  window.addEventListener('blur', function(){ endDrag(null, true); });
+
+  function onReduceChange(){
+    reduceMotion = reduceQuery.matches;
+    if(reduceMotion && (mode === 'momentum' || mode === 'waiting')){
+      velocity = 0;
+      setMode('auto'); /* auto stands still while reduced motion is on */
+    }
+  }
+  if(reduceQuery.addEventListener) reduceQuery.addEventListener('change', onReduceChange);
+  else if(reduceQuery.addListener) reduceQuery.addListener(onReduceChange);
 })();
 </script>
 </body>
